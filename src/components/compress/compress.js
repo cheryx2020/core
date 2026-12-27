@@ -6,30 +6,19 @@ import {
   isAudioOnlyFormat,
   isGifFormat,
 } from "./ffmpeg-options";
-import {
-  buildFFmpegArgs,
-  buildGifArgs,
-  getOutputFileName,
-  getOutputMimeType,
-  formatCommandPreview,
-} from "./command-builder";
+import { formatCommandPreview } from "./command-builder";
+import { runCompressionJob } from "./run-compression-job";
 import OptionsPanel from "./options-panel";
 
 // ── Analytics helper ──
-
 const logEvent = (eventData) => {
   if (typeof window !== "undefined" && typeof window.gtag === "function") {
     const { eventAction, event_category, event_label, value } = eventData;
-    window.gtag("event", eventAction, {
-      event_category,
-      event_label,
-      value,
-    });
+    window.gtag("event", eventAction, { event_category, event_label, value });
   }
 };
 
 // ── Constants ──
-
 const COMPRESS_TYPE = {
   COMPRESS: "compress",
   GIF: "gif",
@@ -37,9 +26,7 @@ const COMPRESS_TYPE = {
   AUDIO: "audio",
   CUSTOM: "custom",
 };
-
 const { COMPRESS, GIF, CONVERT, AUDIO, CUSTOM } = COMPRESS_TYPE;
-
 const TITLE = {
   [COMPRESS]: "Compress Video",
   [GIF]: "Convert Video to GIF",
@@ -47,7 +34,6 @@ const TITLE = {
   [AUDIO]: "Extract / Convert Audio",
   [CUSTOM]: "FFmpeg Custom",
 };
-
 const DESCRIPTION = {
   [COMPRESS]: "Reduce the file size while maximizing video quality.",
   [GIF]: "Convert your video to GIF format.",
@@ -56,9 +42,6 @@ const DESCRIPTION = {
   [CUSTOM]: "Full control over FFmpeg options.",
 };
 
-/**
- * Returns the default options object for a given conversion type.
- */
 function getDefaultOptionsForType(type) {
   switch (type) {
     case GIF:
@@ -87,15 +70,10 @@ function getDefaultOptionsForType(type) {
   }
 }
 
-/**
- * Returns the file input accept attribute for a given type.
- */
 function getAcceptAttribute(type) {
   if (type === AUDIO) return "video/*,audio/*";
   return "video/*";
 }
-
-// ── Main Component ──
 
 const Compress = ({
   FFmpeg,
@@ -103,14 +81,12 @@ const Compress = ({
   coreURL,
   wasmURL,
   type = COMPRESS_TYPE.COMPRESS,
-  // New props
   defaultOptions = {},
   showOptionsPanel = true,
   onOptionsChange,
   onCommandPreview,
   presets = null,
 }) => {
-  // ── State ──
   const [outputPreview, setOutputPreview] = useState(null);
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -126,19 +102,31 @@ const Compress = ({
   const [errorMessage, setErrorMessage] = useState("");
   const [ffmpegLogs, setFfmpegLogs] = useState([]);
   const outputBlobRef = useRef(null);
+  const busyRef = useRef(false);
+  const outputURLRef = useRef(null);
+  const outputFormatRef = useRef(null);
+  const mountedRef = useRef(true);
 
-  // FFmpeg options state — merge type defaults with caller overrides
   const [options, setOptions] = useState(() => ({
     ...getDefaultOptionsForType(type),
     ...defaultOptions,
   }));
 
-  // Notify parent when options change
   useEffect(() => {
     if (onOptionsChange) onOptionsChange(options);
   }, [options, onOptionsChange]);
 
-  // ── Timer ──
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (outputURLRef.current) URL.revokeObjectURL(outputURLRef.current);
+      if (ffmpegRef.current && typeof ffmpegRef.current.terminate === "function") {
+        ffmpegRef.current.terminate();
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!isRunning) return;
     const interval = setInterval(() => {
@@ -150,120 +138,88 @@ const Compress = ({
   const startTimer = () => setIsRunning(true);
   const stopTimer = () => setIsRunning(false);
 
-  // ── FFmpeg instance ──
   const loadFFmpeg = async () => {
     const ffmpeg = new FFmpeg();
     await ffmpeg.load({ coreURL, wasmURL });
     ffmpegRef.current = ffmpeg;
   };
 
-  // ── Helpers ──
   const getFileSize = (data, isGetFromLength) => {
     const size = isGetFromLength ? data.length : data.size;
     return (size / (1024 * 1024)).toFixed(2);
   };
 
-  // ── Core processing ──
+  const clearOutput = () => {
+    if (outputURLRef.current) URL.revokeObjectURL(outputURLRef.current);
+    outputURLRef.current = null;
+    outputFormatRef.current = null;
+    outputBlobRef.current = null;
+    setOutputPreview(null);
+  };
+
   const processFile = async (file) => {
+    if (!file || busyRef.current) return;
+    busyRef.current = true;
+    const jobOptions = { ...options };
     setLoading(true);
+    setProgress(0);
+    setElapsedTime(0);
     setErrorMessage("");
     setFfmpegLogs([]);
+    clearOutput();
     startTimer();
     setInputFileSize(getFileSize(file));
 
     try {
-      if (!ffmpegRef.current) {
-        await loadFFmpeg();
-      }
-
-      const ffmpeg = ffmpegRef.current;
-
-      // Progress listener
-      ffmpeg.on("progress", ({ progress: p }) => {
-        setProgress(p);
+      if (!ffmpegRef.current) await loadFFmpeg();
+      const { blob, commands } = await runCompressionJob({
+        ffmpeg: ffmpegRef.current,
+        file,
+        fetchFile,
+        options: jobOptions,
+        onProgress: (p) => { if (mountedRef.current) setProgress(p); },
+        onLog: (message) => {
+          if (mountedRef.current) setFfmpegLogs((prev) => [...prev.slice(-499), message]);
+        },
       });
-
-      // Log listener for error capture
-      ffmpeg.on("log", ({ message }) => {
-        setFfmpegLogs((prev) => [...prev, message]);
-      });
-
-      const inputVideoFileName = file.name;
-      const outputFileName = getOutputFileName(inputVideoFileName, options);
-
-      // Write input file to virtual FS
-      await ffmpeg.writeFile(inputVideoFileName, await fetchFile(file));
-
-      // Build and execute command(s)
-      if (isGifFormat(options.outputFormat)) {
-        // 2-pass GIF encoding for high quality
-        const { pass1, pass2, paletteFile } = buildGifArgs(
-          inputVideoFileName,
-          outputFileName,
-          options
-        );
-
-        if (onCommandPreview) {
-          onCommandPreview({
-            pass1: formatCommandPreview(pass1),
-            pass2: formatCommandPreview(pass2),
-          });
-        }
-
-        await ffmpeg.exec(pass1);
-        await ffmpeg.exec(pass2);
-
-        // Clean up palette file
-        try {
-          await ffmpeg.deleteFile(paletteFile);
-        } catch (_) {
-          /* ignore cleanup errors */
-        }
-      } else {
-        const args = buildFFmpegArgs(inputVideoFileName, outputFileName, options);
-
-        if (onCommandPreview) {
-          onCommandPreview({ command: formatCommandPreview(args) });
-        }
-
-        await ffmpeg.exec(args);
+      if (!mountedRef.current) return;
+      if (onCommandPreview) {
+        const previews = commands.map(formatCommandPreview);
+        onCommandPreview(previews.length === 2
+          ? { pass1: previews[0], pass2: previews[1] }
+          : { command: previews[0] });
       }
-
-      // Read output
-      const fileData = await ffmpeg.readFile(outputFileName);
-      setOutputFileSize(getFileSize(fileData, true));
-
-      const data = new Uint8Array(fileData);
-      const mimeType = getOutputMimeType(options);
-      const blob = new Blob([data.buffer], { type: mimeType });
+      setOutputFileSize(getFileSize(blob));
       outputBlobRef.current = blob;
+      outputFormatRef.current = jobOptions.outputFormat;
       const outputURL = URL.createObjectURL(blob);
+      outputURLRef.current = outputURL;
       setOutputPreview(outputURL);
-
       logEvent({
         eventAction: "compress_success",
         event_category: "Compress Result",
         event_label: `${conversionType} Success`,
-        value: inputFileSize + " MB",
+        value: getFileSize(file) + " MB",
       });
     } catch (err) {
-      const errMsg =
-        err && err.message ? err.message : "An unknown error occurred.";
-      setErrorMessage(errMsg);
+      if (mountedRef.current) setErrorMessage(err?.message || "An unknown error occurred.");
       logEvent({
         eventAction: "compress_error",
         event_category: "Compress Result",
         event_label: `${conversionType} Error`,
-        value: inputFileSize + " MB",
+        value: getFileSize(file) + " MB",
       });
     } finally {
-      setLoading(false);
-      stopTimer();
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+        stopTimer();
+      }
     }
   };
 
-  // ── File input handler ──
   const handleFileChange = (e) => {
+    if (busyRef.current) return;
     const file = e.target.files?.[0];
     if (file) {
       inputFileRef.current = file;
@@ -278,7 +234,7 @@ const Compress = ({
   };
 
   const handleRecompress = () => {
-    if (inputFileRef.current) {
+    if (inputFileRef.current && !busyRef.current) {
       logEvent({
         eventAction: "click",
         event_category: TITLE[conversionType] || "Convert",
@@ -289,7 +245,6 @@ const Compress = ({
     }
   };
 
-  // ── Download ──
   const handleDownload = () => {
     if (outputPreview) {
       logEvent({
@@ -297,7 +252,7 @@ const Compress = ({
         event_category: "Download Result",
         event_label: "Download Result",
       });
-      const format = OUTPUT_FORMATS[options.outputFormat];
+      const format = OUTPUT_FORMATS[outputFormatRef.current];
       const ext = format ? format.ext : ".mp4";
       const downloadLink = document.createElement("a");
       downloadLink.href = outputPreview;
@@ -306,49 +261,37 @@ const Compress = ({
     }
   };
 
-  // ── Share ──
   const canShare = typeof navigator !== "undefined" && !!navigator.share;
 
   const handleShare = async () => {
     if (!outputBlobRef.current) return;
-
-    const format = OUTPUT_FORMATS[options.outputFormat];
+    const format = OUTPUT_FORMATS[outputFormatRef.current];
     const ext = format ? format.ext : ".mp4";
     const mimeType = format ? format.mime : "application/octet-stream";
     const fileName = `output${ext}`;
     const file = new File([outputBlobRef.current], fileName, { type: mimeType });
-
     logEvent({
       eventAction: "click",
       event_category: "Share Result",
       event_label: "Share Result",
     });
-
     try {
       if (navigator.canShare && !navigator.canShare({ files: [file] })) {
-        // File sharing not supported, fall back to URL sharing
         await navigator.share({
           title: "Compressed Video",
           text: `Check out this compressed ${format?.label || "video"} file`,
         });
         return;
       }
-
-      await navigator.share({
-        title: "Compressed Video",
-        files: [file],
-      });
+      await navigator.share({ title: "Compressed Video", files: [file] });
     } catch (err) {
-      // User cancelled or share failed — ignore AbortError
-      if (err.name !== "AbortError") {
-        console.error("Share failed:", err);
-      }
+      if (err.name !== "AbortError") console.error("Share failed:", err);
     }
   };
 
-  // ── Reset ──
   const reset = () => {
-    setOutputPreview(null);
+    if (busyRef.current) return;
+    clearOutput();
     setProgress(0);
     if (inputRef && inputRef.current) inputRef.current.value = "";
     setElapsedTime(0);
@@ -356,24 +299,20 @@ const Compress = ({
     setOutputFileSize(0);
     setErrorMessage("");
     setFfmpegLogs([]);
-    outputBlobRef.current = null;
+    inputFileRef.current = null;
   };
 
-  // ── Conversion type change ──
   const handleTypeChange = useCallback(
     (newType) => {
+      if (busyRef.current) return;
       setConversionType(newType);
-      setOptions((prev) => ({
-        ...getDefaultOptionsForType(newType),
-        ...defaultOptions,
-      }));
+      setOptions({ ...getDefaultOptionsForType(newType), ...defaultOptions });
       reset();
     },
     [defaultOptions]
   );
 
-  // ── Time formatting ──
-  const percentageDone = parseFloat(`${progress * 100}`).toFixed(0);
+  const percentageDone = Math.round(Math.max(0, Math.min(1, progress)) * 100);
   const hours = Math.floor(elapsedTime / 3600);
   const minutes = Math.floor((elapsedTime % 3600) / 60);
   const seconds = elapsedTime % 60;
@@ -381,8 +320,6 @@ const Compress = ({
   const formattedTime =
     (hours > 0 ? `${padTime(hours)}:` : "") +
     `${padTime(minutes)}:${padTime(seconds)}`;
-
-  // ── Estimated finish time ──
   const estimatedTimeRemaining =
     progress > 0.02
       ? Math.max(0, Math.round(elapsedTime / progress - elapsedTime))
@@ -397,8 +334,8 @@ const Compress = ({
     estimatedTimeRemaining !== null ? formatDuration(estimatedTimeRemaining) : null;
 
   const { wrapper, optionsToggle, errorAlert, logPanel } = styles ?? {};
-  const audioOnly = isAudioOnlyFormat(options.outputFormat);
-  const gifMode = isGifFormat(options.outputFormat);
+  const audioOnly = isAudioOnlyFormat(outputFormatRef.current || options.outputFormat);
+  const gifMode = isGifFormat(outputFormatRef.current || options.outputFormat);
 
   return (
     <div className={`container my-4 ${wrapper || ""}`}>
@@ -415,6 +352,7 @@ const Compress = ({
             <button
               key={key}
               type="button"
+              disabled={loading}
               className={`btn btn-sm ${
                 conversionType === value
                   ? "btn-primary"
@@ -433,6 +371,7 @@ const Compress = ({
         <div className="mb-3 text-center">
           <button
             type="button"
+            disabled={loading}
             className={`btn btn-sm btn-outline-primary ${optionsToggle || ""}`}
             onClick={() => setPanelVisible((v) => !v)}
           >
@@ -442,7 +381,7 @@ const Compress = ({
       )}
 
       {/* ── Options panel ── */}
-      {showOptionsPanel && panelVisible && (
+      {showOptionsPanel && panelVisible && !loading && (
         <OptionsPanel options={options} onChange={setOptions} />
       )}
 
@@ -451,6 +390,7 @@ const Compress = ({
         type="file"
         ref={inputRef}
         accept={getAcceptAttribute(conversionType)}
+        disabled={loading}
         onChange={handleFileChange}
         className="form-control mb-3"
       />
@@ -477,7 +417,7 @@ const Compress = ({
               <div
                 className="progress-bar"
                 role="progressbar"
-                style={{ width: `${progress * 100}%` }}
+                style={{ width: `${percentageDone}%` }}
                 aria-valuenow={percentageDone}
                 aria-valuemin="0"
                 aria-valuemax="100"
@@ -527,7 +467,7 @@ const Compress = ({
                 className="btn btn-success ms-1"
               >
                 Download{" "}
-                {OUTPUT_FORMATS[options.outputFormat]?.label || "File"}
+                {OUTPUT_FORMATS[outputFormatRef.current || options.outputFormat]?.label || "File"}
               </button>
               {canShare && (
                 <button
@@ -620,5 +560,4 @@ const Compress = ({
 };
 
 Compress.CompressType = COMPRESS_TYPE;
-
 export default Compress;
